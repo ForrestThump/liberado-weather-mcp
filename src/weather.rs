@@ -39,21 +39,55 @@ impl GeocodingResult {
     }
 }
 
+/// Split a free-form location into a bare city (open-meteo's geocoder only matches on that) and
+/// lower-cased admin/country hints. `"Mesa, Arizona"` → `("Mesa", ["arizona"])`; `"London"` →
+/// `("London", [])`. The model naturally sends "City, State", which the raw `name=` param rejects
+/// outright — so we search by the city and disambiguate with the hints.
+fn parse_location(location: &str) -> (&str, Vec<String>) {
+    let mut parts = location.split(',').map(str::trim).filter(|p| !p.is_empty());
+    let city = parts.next().unwrap_or_else(|| location.trim());
+    let hints = parts.map(|p| p.to_lowercase()).collect();
+    (city, hints)
+}
+
+/// Choose the best geocoding candidate: prefer one whose `admin1` or `country` matches any hint
+/// (either direction of `contains`, so "Arizona" matches the hint "arizona"); otherwise fall back to
+/// the first result, which open-meteo returns population-sorted (so bare "Mesa" or an unmatched
+/// abbreviation like "AZ" still lands on the largest Mesa). `None` only when there are no candidates.
+fn pick_result(results: Vec<GeocodingResult>, hints: &[String]) -> Option<GeocodingResult> {
+    if results.is_empty() {
+        return None;
+    }
+    if hints.is_empty() {
+        return results.into_iter().next();
+    }
+    let matched = results.iter().position(|r| {
+        let a = r.admin1.as_deref().unwrap_or("").to_lowercase();
+        let c = r.country.as_deref().unwrap_or("").to_lowercase();
+        hints.iter().any(|h| {
+            (!a.is_empty() && (a.contains(h) || h.contains(&a)))
+                || (!c.is_empty() && (c.contains(h) || h.contains(&c)))
+        })
+    });
+    let mut results = results;
+    Some(results.remove(matched.unwrap_or(0)))
+}
+
 pub async fn geocode(
     client: &reqwest::Client,
     location: &str,
 ) -> Result<GeocodingResult, WeatherError> {
+    let (city, hints) = parse_location(location);
     let resp: GeocodingResponse = client
         .get("https://geocoding-api.open-meteo.com/v1/search")
-        .query(&[("name", location), ("count", "1"), ("language", "en")])
+        .query(&[("name", city), ("count", "10"), ("language", "en")])
         .send()
         .await?
         .error_for_status()?
         .json()
         .await?;
 
-    resp.results
-        .and_then(|mut r| if r.is_empty() { None } else { Some(r.remove(0)) })
+    pick_result(resp.results.unwrap_or_default(), &hints)
         .ok_or_else(|| WeatherError::NotFound(location.to_string()))
 }
 
@@ -394,5 +428,84 @@ mod tests {
         assert_eq!(200u8.clamp(1, 16), 16);
         assert_eq!(0u8.clamp(1, 16), 1);
         assert_eq!(7u8.clamp(1, 16), 7);
+    }
+
+    // --- parse_location: "City, State" is the format the model actually sends ---
+
+    #[test]
+    fn parse_location_city_and_state() {
+        let (city, hints) = parse_location("Mesa, Arizona");
+        assert_eq!(city, "Mesa");
+        assert_eq!(hints, vec!["arizona"]);
+    }
+
+    #[test]
+    fn parse_location_bare_city() {
+        let (city, hints) = parse_location("London");
+        assert_eq!(city, "London");
+        assert!(hints.is_empty());
+    }
+
+    #[test]
+    fn parse_location_city_state_country() {
+        let (city, hints) = parse_location("Portland, Oregon, United States");
+        assert_eq!(city, "Portland");
+        assert_eq!(hints, vec!["oregon", "united states"]);
+    }
+
+    #[test]
+    fn parse_location_trims_whitespace() {
+        let (city, hints) = parse_location("  Mesa ,  AZ ");
+        assert_eq!(city, "Mesa");
+        assert_eq!(hints, vec!["az"]);
+    }
+
+    // --- pick_result: disambiguation by admin1/country hint, else population-sorted first ---
+
+    fn geo(name: &str, admin1: Option<&str>, country: Option<&str>) -> GeocodingResult {
+        GeocodingResult {
+            name: name.into(),
+            latitude: 0.0,
+            longitude: 0.0,
+            admin1: admin1.map(str::to_string),
+            country: country.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn pick_result_matches_state_hint() {
+        // "Portland, Oregon" must pick Oregon, not the (population-first) Maine Portland.
+        let results = vec![
+            geo("Portland", Some("Maine"), Some("United States")),
+            geo("Portland", Some("Oregon"), Some("United States")),
+        ];
+        let picked = pick_result(results, &["oregon".to_string()]).unwrap();
+        assert_eq!(picked.admin1.as_deref(), Some("Oregon"));
+    }
+
+    #[test]
+    fn pick_result_falls_back_to_first_when_hint_unmatched() {
+        // "Mesa, AZ" — the abbreviation won't match admin1 "Arizona", so take the top (largest) Mesa.
+        let results = vec![
+            geo("Mesa", Some("Arizona"), Some("United States")),
+            geo("Mesa", Some("Washington"), Some("United States")),
+        ];
+        let picked = pick_result(results, &["az".to_string()]).unwrap();
+        assert_eq!(picked.admin1.as_deref(), Some("Arizona"));
+    }
+
+    #[test]
+    fn pick_result_no_hints_takes_first() {
+        let results = vec![
+            geo("London", Some("England"), Some("United Kingdom")),
+            geo("London", Some("Ontario"), Some("Canada")),
+        ];
+        let picked = pick_result(results, &[]).unwrap();
+        assert_eq!(picked.country.as_deref(), Some("United Kingdom"));
+    }
+
+    #[test]
+    fn pick_result_empty_is_none() {
+        assert!(pick_result(vec![], &["arizona".to_string()]).is_none());
     }
 }
